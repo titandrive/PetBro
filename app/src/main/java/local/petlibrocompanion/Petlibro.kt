@@ -169,8 +169,8 @@ data class TodayStats(val day: String, val eatingTimes: Int, val feedingTimes: I
 }
 
 /** A meal the feeder dispensed. [kind] is Petlibro's event type, like MANUAL_FEEDING_SUCCESS. */
-data class FeederRecord(val time: Long, val portions: Int, val kind: String) {
-    fun toJson(): JSONObject = JSONObject().put("time", time).put("portions", portions).put("kind", kind)
+data class FeederRecord(val time: Long, val portions: Int, val kind: String, val serial: String? = null) {
+    fun toJson(): JSONObject = JSONObject().put("time", time).put("portions", portions).put("kind", kind).put("serial", serial ?: JSONObject.NULL)
 
     /** Where Petlibro says it came from. */
     val label: String get() = when {
@@ -180,7 +180,10 @@ data class FeederRecord(val time: Long, val portions: Int, val kind: String) {
     }
 
     companion object {
-        fun fromJson(o: JSONObject) = FeederRecord(o.getLong("time"), o.optInt("portions"), o.optString("kind"))
+        fun fromJson(o: JSONObject) = FeederRecord(
+            o.getLong("time"), o.optInt("portions"), o.optString("kind"),
+            o.optString("serial").takeIf { it.isNotBlank() && it != "null" },
+        )
     }
 }
 
@@ -410,7 +413,7 @@ object Petlibro {
             val time = r.optLong("recordTime", 0L).takeIf { it > 0 } ?: return
             // Petlibro can log a meal before its dispensed count is in (0): fall back to what was asked for.
             val portions = r.optInt("actualGrainNum", 0).takeIf { it > 0 } ?: r.optInt("expectGrainNum", 0)
-            out += FeederRecord(time, portions, r.optString("eventType"))
+            out += FeederRecord(time, portions, r.optString("eventType"), serial)
         }
         for (i in 0 until data.length()) {
             val day = data.optJSONObject(i) ?: continue
@@ -564,24 +567,42 @@ object Session {
     fun config(context: Context, serial: String): FeederConfig? =
         prefs(context).getString("config_$serial", null)?.let { runCatching { FeederConfig.fromJson(JSONObject(it)) }.getOrNull() }
 
-    fun savePets(context: Context, names: List<String>) = prefs(context).edit().putString("pets", JSONArray(names).toString()).apply()
+    fun savePets(context: Context, serial: String, names: List<String>) =
+        prefs(context).edit().putString("pets_$serial", JSONArray(names).toString()).apply()
 
-    fun pets(context: Context): List<String> = runCatching {
-        val a = JSONArray(prefs(context).getString("pets", "[]"))
+    /** The names of the pets bound to feeder [serial], as last read. */
+    fun pets(context: Context, serial: String): List<String> = runCatching {
+        // Before several feeders, the selected one's were kept under "pets".
+        val raw = prefs(context).getString("pets_$serial", null)
+            ?: prefs(context).getString("pets", null)?.takeIf { serial == feeder(context) } ?: "[]"
+        val a = JSONArray(raw)
         (0 until a.length()).map { a.getString(it) }
     }.getOrDefault(emptyList())
 
-    fun saveToday(context: Context, t: TodayStats) = prefs(context).edit()
-        .putString("todayDay", t.day).putInt("todayEating", t.eatingTimes)
-        .putInt("todayFeeds", t.feedingTimes).putInt("todayPortions", t.feedingPortions)
-        .putInt("todayEatingSeconds", t.eatingSeconds).apply()
+    fun saveToday(context: Context, serial: String, t: TodayStats) = prefs(context).edit()
+        .putString("today_$serial", JSONObject().put("day", t.day).put("eating", t.eatingTimes).put("feeds", t.feedingTimes)
+            .put("portions", t.feedingPortions).put("seconds", t.eatingSeconds).toString())
+        .apply()
 
-    /** Today's feeder numbers as last read, or null if none were read today. */
-    fun today(context: Context): TodayStats? {
+    /** Feeder [serial]'s numbers for today as last read, or null if none were read today. */
+    fun today(context: Context, serial: String): TodayStats? {
         val p = prefs(context)
-        val day = p.getString("todayDay", null) ?: return null
-        return TodayStats(day, p.getInt("todayEating", -1), p.getInt("todayFeeds", -1), p.getInt("todayPortions", -1), p.getInt("todayEatingSeconds", -1)).takeIf { it.isToday }
+        val t = p.getString("today_$serial", null)?.let {
+            runCatching { JSONObject(it) }.getOrNull()?.let { o ->
+                TodayStats(o.getString("day"), o.optInt("eating", -1), o.optInt("feeds", -1), o.optInt("portions", -1), o.optInt("seconds", -1))
+            }
+        } ?: p.getString("todayDay", null)?.takeIf { serial == feeder(context) }?.let { day ->
+            TodayStats(day, p.getInt("todayEating", -1), p.getInt("todayFeeds", -1), p.getInt("todayPortions", -1), p.getInt("todayEatingSeconds", -1))
+        }
+        return t?.takeIf { it.isToday }
     }
+
+    /** The feeders PetBro can feed, as last read, with their PetBro names. */
+    fun feeders(context: Context): List<Device> =
+        devices(context).orEmpty().filter { it.canFeed }.map { it.copy(nickname = nickname(context, it.serial)) }
+
+    /** A feeder's name in PetBro, by serial. */
+    fun label(context: Context, serial: String?): String? = feeders(context).firstOrNull { it.serial == serial }?.label
 
     /** The account's devices as last read, so the app can show them before Petlibro answers. */
     fun saveDevices(context: Context, devices: List<Device>) {

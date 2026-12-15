@@ -1039,3 +1039,20 @@ fun Modifier.scanlines(vignette: Boolean = false) = drawWithContent {
 /** [scanlines] when the theme calls for them. */
 @Composable
 fun Modifier.themeScanlines(vignette: Boolean = false): Modifier = if (LocalPalette.current.scanlines) scanlines(vignette) else this
+
+
+/**
+ * Which feeder something feeds, as a pill choice: each feeder by name, "All", and with
+ * [allowSelected] "Selected" (null: whichever feeder is selected in the app at the time).
+ */
+@Composable
+fun FeederChoice(feeders: List<Device>, target: String?, allowSelected: Boolean = false, label: String = "Feeder", onChange: (String?) -> Unit) {
+    val options: List<String?> = (if (allowSelected) listOf<String?>(null) else emptyList()) + feeders.map { it.serial } + Feeder.ALL
+    Segmented(label, options, target, { t ->
+        when (t) {
+            null -> "Selected"
+            Feeder.ALL -> "All"
+            else -> feeders.firstOrNull { it.serial == t }?.label ?: "Feeder"
+        }
+    }) { onChange(it) }
+}

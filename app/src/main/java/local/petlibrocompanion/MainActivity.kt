@@ -245,15 +245,11 @@ private fun App() {
 
 private enum class FeedState { READY, FEEDING, BLOCKED }
 
-/** Feed Now from the app: dispenses [portions] and says how it went. */
-private fun feed(context: android.content.Context, portions: Int) {
-    Feeder.feedNow(context, portions) { entry ->
-        if (entry.ok) Haptics.finished(context)
-        Toast.makeText(
-            context,
-            if (entry.ok) "Dispensing ${portionsLabel(entry.portions)}" else entry.message,
-            Toast.LENGTH_LONG,
-        ).show()
+/** Feed Now from the app: dispenses [portions] from [target] (null: the selected feeder) and says how it went. */
+private fun feed(context: android.content.Context, portions: Int, target: String? = null) {
+    Feeder.feedNow(context, portions, target = target) { entries ->
+        if (entries.all { it.ok }) Haptics.finished(context)
+        Toast.makeText(context, Feeder.outcome(context, entries), Toast.LENGTH_LONG).show()
     }
 }
 
@@ -355,6 +351,9 @@ private fun FeedSheet(onDismiss: () -> Unit) {
     val portions by Prefs.quickPortionsFlow.collectAsStateWithLifecycle()
     val account by Feeder.account.collectAsStateWithLifecycle()
     val name = (account as? AccountState.SignedIn)?.feeder?.label
+    val feeders = (account as? AccountState.SignedIn)?.devices?.filter { it.canFeed }.orEmpty()
+    // With several feeders, this dispense can go to another one, or all; a tap on the paw stays on the selected one.
+    var target by remember { mutableStateOf(Session.feeder(context)) }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -377,12 +376,13 @@ private fun FeedSheet(onDismiss: () -> Unit) {
                     .padding(horizontal = 16.dp, vertical = 12.dp)
             ) {
                 PortionStepper(portions) { Prefs.setQuickPortions(context, it) }
+                if (feeders.size > 1) FeederChoice(feeders, target, label = "Dispense from") { target = it }
             }
             Button(
                 onClick = {
                     Haptics.press(context)
                     onDismiss()
-                    if (!Feeder.feeding.value) feed(context, portions)
+                    if (!Feeder.feeding.value) feed(context, portions, target)
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = LocalPalette.current.warning),
                 shape = MaterialTheme.shapes.extraLarge,
@@ -530,7 +530,7 @@ private fun FeederCard(a: AccountState.SignedIn) {
             }
             feeders.size == 1 -> DeviceRow(feeders[0], picked = true, onPick = null)
             else -> {
-                Text("Tap a feeder to pick the one PetBro feeds", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                // The outlined one is selected: the paw, Configure and the Meals card act on it.
                 feeders.forEach { d -> DeviceRow(d, picked = d.serial == a.feeder?.serial) { Feeder.pickFeeder(context, d) } }
             }
         }
@@ -638,7 +638,7 @@ private fun FeederSheet(device: Device, picked: Boolean, onPick: (() -> Unit)?, 
         ) {
             if (onPick != null && !picked) {
                 Button(onClick = { Haptics.tick(context); onPick(); onDismiss() }, shape = MaterialTheme.shapes.extraLarge, modifier = Modifier.fillMaxWidth()) {
-                    Text("Feed from this one")
+                    Text("Select this feeder")
                 }
             }
 
@@ -692,13 +692,14 @@ private fun FeederSheet(device: Device, picked: Boolean, onPick: (() -> Unit)?, 
                 }
             }
 
-            if (picked) {
+            run {
+                val feederPets = pets[device.serial].orEmpty()
                 DetailGroup("Today") {
-                    val t = today?.takeIf { it.isToday }
-                    t?.takeIf { it.eatingTimes >= 0 }?.let { DetailRow("${pets.singleOrNull() ?: "Pet"} ate", it.ateLabel()) }
+                    val t = today[device.serial]?.takeIf { it.isToday }
+                    t?.takeIf { it.eatingTimes >= 0 }?.let { DetailRow("${feederPets.singleOrNull() ?: "Pet"} ate", it.ateLabel()) }
                     t?.takeIf { it.feedingTimes >= 0 }?.let { DetailRow("Meals out", "${it.feedingTimes}") }
                     t?.takeIf { it.feedingPortions >= 0 }?.let { DetailRow("Portions", "${it.feedingPortions}") }
-                    if (pets.isNotEmpty()) DetailRow(if (pets.size == 1) "Pet" else "Pets", pets.joinToString())
+                    if (feederPets.isNotEmpty()) DetailRow(if (feederPets.size == 1) "Pet" else "Pets", feederPets.joinToString())
                 }
             }
 
@@ -798,12 +799,15 @@ private fun TodayCard(onOpenSchedule: () -> Unit, onOpenLog: () -> Unit) {
             },
             onClick = onOpenSchedule,
         )
-        val last = log.firstOrNull()
+        // The selected feeder's: its pet, and its last meal.
+        val account by Feeder.account.collectAsStateWithLifecycle()
+        val selected = (account as? AccountState.SignedIn)?.feeder?.serial ?: Session.feeder(LocalContext.current)
+        val last = log.firstOrNull { e -> selected == null || with(FeedLog) { e.belongsTo(selected, selected) } }
         // Counted by the feeder from the pet's RFID tag: visits and time at the bowl, not when.
         val today by Feeder.today.collectAsStateWithLifecycle()
         val pets by Feeder.pets.collectAsStateWithLifecycle()
-        today?.takeIf { it.isToday && it.eatingTimes >= 0 }?.let { t ->
-            InfoRow("${pets.singleOrNull() ?: "Your pet"} ate today", t.ateLabel().replaceFirstChar { it.uppercase() }, onClick = onOpenLog)
+        selected?.let { today[it] }?.takeIf { it.isToday && it.eatingTimes >= 0 }?.let { t ->
+            InfoRow("${selected?.let { pets[it] }?.singleOrNull() ?: "Your pet"} ate today", t.ateLabel().replaceFirstChar { it.uppercase() }, onClick = onOpenLog)
         }
         InfoRow(
             "Last feed",
@@ -935,7 +939,7 @@ private fun ScheduleScreen() {
                     onClick = {
                         Haptics.tick(context)
                         val hour = ((meals.maxOfOrNull { it.hour } ?: 4) + 4).let { if (it > 23) 8 else it }
-                        Meals.set(context, meals + Meal(name = Meal.nameFor(hour), hour = hour, portions = meals.lastOrNull()?.portions ?: 1))
+                        Meals.set(context, meals + Meal(name = Meal.nameFor(hour), hour = hour, portions = meals.lastOrNull()?.portions ?: 1, feeder = Session.feeder(context)))
                     },
                     shape = MaterialTheme.shapes.extraLarge,
                     modifier = Modifier.fillMaxWidth().height(52.dp),
@@ -1025,6 +1029,11 @@ private fun MealCard(meal: Meal, canRemove: Boolean, onChange: (Meal) -> Unit, o
                     }
                 }
                 PortionStepper(meal.portions) { onChange(meal.copy(portions = it)) }
+                // With several feeders, which one this meal feeds (or all); old meals feed the selected one.
+                val feeders = remember { Session.feeders(context) }
+                if (feeders.size > 1) {
+                    FeederChoice(feeders, meal.feeder ?: Session.feeder(context)) { onChange(meal.copy(feeder = it)) }
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     val next = meal.nextRun()
                     Text(
@@ -1088,14 +1097,19 @@ private fun LogScreen(onBack: () -> Unit) {
     val palette = LocalPalette.current
     val own by FeedLog.entries.collectAsStateWithLifecycle()
     val feederLog by FeedLog.feeder.collectAsStateWithLifecycle()
-    val entries = remember(own, feederLog) { FeedLog.merge(own, feederLog) }
+    val feeders = remember { Session.feeders(context) }
+    // With several feeders: all of them, or one.
+    var only by rememberSaveable { mutableStateOf<String?>(null) }
+    val selected = Session.feeder(context)
+    val entries = remember(own, feederLog, only) {
+        FeedLog.merge(own, feederLog).filter { e -> only == null || with(FeedLog) { e.belongsTo(only!!, selected) } }
+    }
     var confirmingClear by remember { mutableStateOf(false) }
-    // The feeder's own record of the week, fresh on opening.
+    // Each feeder's own record of the week, fresh on opening.
     LaunchedEffect(Unit) {
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            val token = Session.token(context)
-            val serial = Session.feeder(context)
-            if (token != null && serial != null) runCatching { Petlibro.records(token, serial) }.getOrNull()?.let { FeedLog.setFeeder(context, it) }
+            val token = Session.token(context) ?: return@withContext
+            feeders.forEach { f -> runCatching { Petlibro.records(token, f.serial) }.getOrNull()?.let { FeedLog.setFeeder(context, f.serial, it) } }
         }
     }
     ScreenColumn("History", onBack = onBack) {
@@ -1107,12 +1121,15 @@ private fun LogScreen(onBack: () -> Unit) {
                 if (entries.isNotEmpty()) TextButton(onClick = { confirmingClear = true }) { Text("Clear") }
             },
         ) {
+            if (feeders.size > 1) {
+                PillSegmented(listOf<String?>(null) + feeders.map { it.serial }, only, { s -> s?.let { feeders.first { f -> f.serial == it }.label } ?: "All" }) { only = it }
+            }
             if (entries.isEmpty()) {
                 Text("Every meal shows up here: from PetBro, and from the feeder's own record (the Petlibro app, its schedule or the feeder's button).", style = MaterialTheme.typography.bodySmall, color = noteColor)
             }
             entries.forEachIndexed { i, entry ->
                 if (i > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                LogRow(entry)
+                LogRow(entry, feederName = if (feeders.size > 1) feeders.firstOrNull { it.serial == (entry.feeder ?: selected) }?.label else null)
             }
         }
     }
@@ -1129,7 +1146,7 @@ private fun LogScreen(onBack: () -> Unit) {
 }
 
 @Composable
-private fun LogRow(entry: FeedEntry) {
+private fun LogRow(entry: FeedEntry, feederName: String? = null) {
     val palette = LocalPalette.current
     val color = if (entry.ok) palette.success else MaterialTheme.colorScheme.error
     Row(verticalAlignment = Alignment.Top, modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
@@ -1154,7 +1171,7 @@ private fun LogRow(entry: FeedEntry) {
                     entry.source == FeedSource.FEEDER -> entry.meal ?: entry.source.label
                     entry.meal != null -> "${entry.source.label} · ${entry.meal}"
                     else -> entry.source.label
-                },
+                } + (feederName?.let { " · $it" } ?: ""),
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1195,6 +1212,13 @@ private fun SettingsScreen() {
                     color = noteColor,
                 )
                 PortionStepper(quick) { Prefs.setQuickPortions(context, it) }
+                // With several feeders: the selected one, or all of them.
+                if (Session.feeders(context).size > 1) {
+                    val quickAll by Prefs.quickAll.collectAsStateWithLifecycle()
+                    Segmented("Tile and shortcut feed", listOf(false, true), quickAll, { if (it) "All feeders" else "Selected feeder" }) {
+                        Prefs.setQuickAll(context, it)
+                    }
+                }
             }
 
             val alertsOn by Prefs.alerts.collectAsStateWithLifecycle()
@@ -1251,6 +1275,7 @@ private fun SettingsScreen() {
                         CopyField("Package", context.packageName)
                         CopyField("Class", FeedNowReceiver::class.java.name)
                         CopyField("Extra (optional, integer)", "${FeedNow.EXTRA_PORTIONS}: 1–${Petlibro.MAX_PORTIONS}")
+                        CopyField("Extra (optional, text)", "${FeedNow.EXTRA_FEEDER}: a feeder's name, or all")
                         Text(
                             "Without the extra it feeds the quick-feed amount. Feeds show up in History.",
                             style = MaterialTheme.typography.bodySmall,

@@ -29,6 +29,21 @@ object FeedNow {
     const val ACTION = "local.petlibrocompanion.action.FEED_NOW"
     /** Optional, for automation: how many portions, 1–48. Without it, the quick-feed amount. */
     const val EXTRA_PORTIONS = "portions"
+    /** Optional, for automation: which feeder, by serial or name (as PetBro or Petlibro calls it), or "all". */
+    const val EXTRA_FEEDER = "feeder"
+
+    /** The tile's and shortcut's feeders: the selected one, or all of them, as set in Settings. */
+    fun quickTarget(context: Context): String? = if (Prefs.quickAll(context)) Feeder.ALL else null
+
+    /** An automation's "feeder" extra as a target: a serial, a feeder's name, "all", or null when absent. */
+    fun targetNamed(context: Context, name: String?): Result<String?> {
+        if (name.isNullOrBlank()) return Result.success(quickTarget(context))
+        if (name.equals("all", ignoreCase = true)) return Result.success(Feeder.ALL)
+        val feeders = Session.feeders(context)
+        val match = feeders.firstOrNull { it.serial.equals(name, true) }
+            ?: feeders.firstOrNull { it.label.equals(name, true) || it.name.equals(name, true) }
+        return match?.let { Result.success(it.serial) } ?: Result.failure(IllegalArgumentException("PetBro: no feeder called \"$name\""))
+    }
     const val LABEL = "Feed now"
     private const val EXTRA_KEY = "key"
     private const val SHORTCUT_ID = "feed_now"
@@ -63,9 +78,9 @@ object FeedNow {
             else -> {
                 Haptics.press(app)
                 toast(app, "Feeding ${portionsLabel(portions)}…")
-                Feeder.feedNow(app, portions, FeedSource.QUICK) { entry ->
+                Feeder.feedNow(app, portions, FeedSource.QUICK, quickTarget(app)) { entries ->
                     // One buzz on the tap is enough away from the app; the message says how it went.
-                    toast(app, if (entry.ok) "Dispensing ${portionsLabel(entry.portions)}" else entry.message)
+                    toast(app, Feeder.outcome(app, entries))
                 }
             }
         }
@@ -121,12 +136,16 @@ class FeedNowReceiver : BroadcastReceiver() {
             Toast.makeText(context, "PetBro: portions must be 1 to ${Petlibro.MAX_PORTIONS}", Toast.LENGTH_LONG).show()
             return
         }
+        val target = FeedNow.targetNamed(context, intent.getStringExtra(FeedNow.EXTRA_FEEDER)).getOrElse {
+            Toast.makeText(context, it.message, Toast.LENGTH_LONG).show()
+            return
+        }
         // Keeps the process up until the request is answered.
         val pending = goAsync()
         Thread({
             try {
                 Feeder.init(context.applicationContext)
-                Feeder.dispense(context.applicationContext, portions, FeedSource.AUTOMATION)
+                Feeder.dispenseTo(context.applicationContext, target, portions, FeedSource.AUTOMATION)
             } finally {
                 pending.finish()
             }

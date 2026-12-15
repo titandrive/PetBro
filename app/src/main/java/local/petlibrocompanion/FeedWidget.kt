@@ -87,8 +87,16 @@ object WidgetPrefs {
         FeedWidget.updateAll(context)
     }
 
+    /** Which feeder widget [id] feeds and shows: a serial, [Feeder.ALL], or null for the selected feeder. */
+    fun feeder(context: Context, id: Int): String? = prefs(context).getString("feeder_$id", null)
+
+    fun setFeeder(context: Context, id: Int, target: String?) {
+        prefs(context).edit().apply { if (target == null) remove("feeder_$id") else putString("feeder_$id", target) }.apply()
+        FeedWidget.updateAll(context)
+    }
+
     fun forget(context: Context, ids: IntArray) {
-        prefs(context).edit().apply { ids.forEach { remove("portions_$it") } }.apply()
+        prefs(context).edit().apply { ids.forEach { remove("portions_$it"); remove("feeder_$it") } }.apply()
     }
 }
 
@@ -107,7 +115,7 @@ class FeedWidget : AppWidgetProvider() {
         val pending = goAsync()
         Thread({
             try {
-                if (Feeder.readToday(context.applicationContext) != null) updateAll(context)
+                if (Feeder.readToday(context.applicationContext)) updateAll(context)
             } finally {
                 pending.finish()
             }
@@ -169,7 +177,10 @@ class FeedWidget : AppWidgetProvider() {
             val accent = palette.mauve.toArgb()
             val text = palette.text.toArgb()
             val background = if (palette.mantle.toArgb() == android.graphics.Color.BLACK) android.graphics.Color.BLACK else palette.surface0.toArgb()
-            val last = FeedLog.lastFed(context)
+            /** The widget's feeder, or null for every feeder at once. */
+            val target = WidgetPrefs.feeder(context, id)
+            val serial: String? = when (target) { Feeder.ALL -> null; null -> Session.feeder(context); else -> target }
+            val last = FeedLog.lastFed(context, serial)
 
             fun build(layout: Int): RemoteViews {
                 val views = RemoteViews(context.packageName, layout)
@@ -214,11 +225,15 @@ class FeedWidget : AppWidgetProvider() {
 
             /** Today's feeds, how often the pet ate (from the feeder) and the next meal, a line each. */
             fun stats(): String {
-                val fed = FeedLog.todayFed(context)
+                val fed = FeedLog.todayFed(context, serial)
                 val lines = mutableListOf("Today: " + if (fed.isEmpty()) "no feeds" else "${fed.size}× · ${fed.sumOf { it.portions }} portions")
-                Session.today(context)?.takeIf { it.eatingTimes >= 0 }?.let { t ->
-                    val pet = Session.pets(context).singleOrNull() ?: "Pet"
-                    lines += "$pet ate ${t.ateLabel()}"
+                // How often each pet ate: this widget's feeder's, or every feeder's.
+                val serials = serial?.let { listOf(it) } ?: Session.feeders(context).map { it.serial }
+                serials.forEach { s ->
+                    Session.today(context, s)?.takeIf { it.eatingTimes >= 0 }?.let { t ->
+                        val pet = Session.pets(context, s).singleOrNull() ?: if (serials.size > 1) Session.label(context, s) ?: "Pet" else "Pet"
+                        lines += "$pet ate ${t.ateLabel()}"
+                    }
                 }
                 val next = if (Meals.scheduleOn(context)) Meals.nextDue(Meals.load(context)) else null
                 lines += if (next == null) "No meals scheduled" else "Next: " + next.first.toLocalTime().format(Clock.format) +
@@ -320,10 +335,10 @@ class FeedWidgetReceiver : BroadcastReceiver() {
         Thread({
             try {
                 Feeder.init(app)
-                val entry = Feeder.dispense(app, portions, FeedSource.QUICK)
+                val entries = Feeder.dispenseTo(app, WidgetPrefs.feeder(app, id), portions, FeedSource.QUICK)
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     // One buzz on the tap is enough away from the app; the message says how it went.
-                    Toast.makeText(app, if (entry.ok) "Dispensing ${portionsLabel(portions)}" else entry.message, Toast.LENGTH_SHORT).show()
+                    Toast.makeText(app, Feeder.outcome(app, entries), Toast.LENGTH_SHORT).show()
                 }
             } finally {
                 FeedWidget.updateAll(app)
@@ -379,6 +394,15 @@ class FeedWidgetConfigure : ComponentActivity() {
                                 PortionStepper(portions) {
                                     portions = it
                                     WidgetPrefs.setPortions(this@FeedWidgetConfigure, id, it)
+                                }
+                                // With several feeders, which one it feeds and shows.
+                                val feeders = remember { Session.feeders(this@FeedWidgetConfigure) }
+                                if (feeders.size > 1) {
+                                    var target by remember { mutableStateOf(WidgetPrefs.feeder(this@FeedWidgetConfigure, id)) }
+                                    FeederChoice(feeders, target, allowSelected = true) {
+                                        target = it
+                                        WidgetPrefs.setFeeder(this@FeedWidgetConfigure, id, it)
+                                    }
                                 }
                             }
                         }

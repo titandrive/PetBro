@@ -20,6 +20,18 @@ Not affiliated with Petlibro.
 - **Tabs** along the bottom: Feeder, Schedule, Configure and Settings, with the paw button in the middle. History opens from the clock button in the Feeder header, or from the Meals card.
 - **Starts instantly:** the devices, today's numbers, feeder details and settings from last time show at once, while a quiet check runs in the background (the refresh button spins; a note says if Petlibro couldn't be reached).
 
+## Several feeders
+
+Every PLAF301 on the account shows on the Feeder tab. One is **selected** (outlined): the paw, Configure and the Meals card act on it. Tap a feeder for its details and **Select this feeder**; Configure has a switcher at the top too.
+
+- **Feed now:** a tap feeds the selected feeder; the hold sheet can dispense from another one, or **All**.
+- **Schedule:** each meal picks its feeder, or **All**. Meals made before there were several feed the selected one.
+- **History:** each meal names its feeder, with a filter for one feeder or all.
+- **Alerts:** every feeder is checked, and a notification names the one with the problem.
+- **Widget:** each widget picks its feeder (Selected, one by name, or All) and shows that feeder's last feed and numbers.
+- **Tile and shortcut:** feed the selected feeder or all of them (**Settings → Quick feed**).
+- **Automation:** an optional `feeder` extra, a feeder's name or `all`.
+
 ## Feed now
 
 - **Tap the paw** in the middle of the tab bar to feed straight away. It buzzes, spins while the request is out, and gives a double buzz and a message once Petlibro accepts it.
@@ -111,6 +123,7 @@ These feed the quick-feed amount with no confirmation.
 | Package | `local.petlibrocompanion` |
 | Class | `local.petlibrocompanion.FeedNowReceiver` |
 | Extra (optional) | `portions`, an integer from 1 to 48 |
+| Extra (optional) | `feeder`, a feeder's name (as PetBro or Petlibro calls it) or serial, or `all`; without it, the tile's choice |
 
 Taps on the widget, tile and shortcut give one buzz. PetBro runs in the background for these, where Android drops ordinary vibrations, so they use notification vibration (no notification is shown); with notification vibration off, they're silent.
 

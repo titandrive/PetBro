@@ -106,6 +106,13 @@ fun ConfigureScreen() {
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 4.dp),
         ) {
+            // With several feeders: which one's settings these are (it becomes the selected feeder).
+            val feeders = (account as? AccountState.SignedIn)?.devices?.filter { it.canFeed }.orEmpty()
+            if (feeders.size > 1 && serial != null) {
+                PillSegmented(feeders.map { it.serial }, serial, { s -> feeders.first { it.serial == s }.label }) { s ->
+                    feeders.firstOrNull { it.serial == s }?.let { Feeder.pickFeeder(context, it) }
+                }
+            }
             val c = config
             when {
                 serial == null -> SectionCard("Feeder", LucidePawPrint, palette.warning) {

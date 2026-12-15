@@ -43,13 +43,13 @@ object Feeder {
     private val _refreshing = MutableStateFlow(false)
     val refreshing: StateFlow<Boolean> = _refreshing
 
-    private val _pets = MutableStateFlow<List<String>>(emptyList())
-    /** The names of the pets bound to the feeder, as last read. */
-    val pets: StateFlow<List<String>> = _pets
+    private val _pets = MutableStateFlow<Map<String, List<String>>>(emptyMap())
+    /** The names of the pets bound to each feeder, by serial, as last read. */
+    val pets: StateFlow<Map<String, List<String>>> = _pets
 
-    private val _today = MutableStateFlow<TodayStats?>(null)
-    /** Today's numbers from the feeder (times the pet ate, meals out), as last read. */
-    val today: StateFlow<TodayStats?> = _today
+    private val _today = MutableStateFlow<Map<String, TodayStats>>(emptyMap())
+    /** Today's numbers from each feeder (times the pet ate, meals out), by serial, as last read. */
+    val today: StateFlow<Map<String, TodayStats>> = _today
 
     /** Why the last background check failed, while the saved devices are still shown. */
     private val _stale = MutableStateFlow<String?>(null)
@@ -62,12 +62,17 @@ object Feeder {
         if (started) return
         started = true
         FeedLog.init(context)
-        _today.value = Session.today(context)
-        _pets.value = Session.pets(context)
+        loadSaved(context)
         if (!Session.hasToken(context)) return
         // Show the devices saved last time straight away, then check them in the background.
         Session.devices(context)?.let { setDevices(context, it, save = false) }
         refresh(context.applicationContext)
+    }
+
+    private fun loadSaved(context: Context) {
+        val serials = Session.feeders(context).map { it.serial }
+        _today.value = serials.mapNotNull { s -> Session.today(context, s)?.let { s to it } }.toMap()
+        _pets.value = serials.associateWith { Session.pets(context, it) }
     }
 
     /** True when Feed Now can go: signed in with a feeder picked. */
@@ -148,30 +153,35 @@ object Feeder {
         }
     }
 
-    /** Re-reads today's feeder numbers in the background; failures keep the last ones. */
+    /** Re-reads every feeder's numbers for today in the background; failures keep the last ones. */
     fun refreshToday(context: Context) {
         val app = context.applicationContext
         scope.launch {
-            val t = withContext(Dispatchers.IO) { readToday(app) } ?: return@launch
-            _today.value = t
-            FeedWidget.updateAll(app)
+            if (withContext(Dispatchers.IO) { readToday(app) }) FeedWidget.updateAll(app)
         }
     }
 
-    /** Blocking: reads and saves today's feeder numbers, or null if they couldn't be read. */
-    fun readToday(context: Context): TodayStats? {
-        val token = Session.token(context) ?: return null
-        val serial = Session.feeder(context) ?: return null
-        // The pets' names rarely change, but they're one small request: read them alongside.
-        runCatching { Petlibro.pets(token, serial) }.getOrNull()?.let {
-            Session.savePets(context, it)
-            _pets.value = it
+    /**
+     * Blocking: reads and saves each feeder's numbers for today, its pets and its meal record.
+     * True if any feeder's numbers were read.
+     */
+    fun readToday(context: Context): Boolean {
+        val token = Session.token(context) ?: return false
+        var any = false
+        Session.feeders(context).forEach { f ->
+            // The pets' names rarely change, but they're one small request: read them alongside.
+            runCatching { Petlibro.pets(token, f.serial) }.getOrNull()?.let {
+                Session.savePets(context, f.serial, it)
+                _pets.value = _pets.value + (f.serial to it)
+            }
+            runCatching { Petlibro.records(token, f.serial) }.getOrNull()?.let { FeedLog.setFeeder(context, f.serial, it) }
+            runCatching { Petlibro.today(token, f.serial) }.getOrNull()?.let {
+                Session.saveToday(context, f.serial, it)
+                _today.value = _today.value + (f.serial to it)
+                any = true
+            }
         }
-        runCatching { Petlibro.records(token, serial) }.getOrNull()?.let { FeedLog.setFeeder(context, it) }
-        return runCatching { Petlibro.today(token, serial) }.getOrNull()?.also {
-            Session.saveToday(context, it)
-            _today.value = it
-        }
+        return any
     }
 
     private fun setDevices(context: Context, devices: List<Device>, save: Boolean = true) {
@@ -182,9 +192,9 @@ object Feeder {
         @Suppress("NAME_SHADOWING")
         val devices = devices.map { it.copy(nickname = Session.nickname(context, it.serial)) }
         val feeders = devices.filter { it.canFeed }
-        // Keep the feeder picked before, if it's still on the account; else the only one there is.
+        // Keep the feeder picked before, if it's still on the account; else the first.
         val saved = Session.feeder(context)
-        val feeder = feeders.firstOrNull { it.serial == saved } ?: feeders.singleOrNull()
+        val feeder = feeders.firstOrNull { it.serial == saved } ?: feeders.firstOrNull()
         Session.setFeeder(context, feeder?.serial)
         _account.value = AccountState.SignedIn(Session.email(context), devices, feeder)
     }
@@ -202,10 +212,22 @@ object Feeder {
         FeedWidget.updateAll(context)
     }
 
+    /** Makes [device] the selected feeder: the one the screens, the paw and Configure act on. */
     fun pickFeeder(context: Context, device: Device) {
         Session.setFeeder(context, device.serial)
         (_account.value as? AccountState.SignedIn)?.let { _account.value = it.copy(feeder = device) }
+        FeedWidget.updateAll(context)
     }
+
+    /** The serials a feed for [target] goes to: one feeder, [ALL] of them, or null for the selected one. */
+    fun targets(context: Context, target: String?): List<String> = when (target) {
+        ALL -> Session.feeders(context).map { it.serial }
+        null -> listOfNotNull(Session.feeder(context))
+        else -> listOf(target)
+    }
+
+    /** A feed target meaning every feeder. */
+    const val ALL = "ALL"
 
     fun signOut(context: Context) {
         Session.clear(context)
@@ -215,16 +237,39 @@ object Feeder {
         FeederAlerts.schedule(context)
     }
 
-    /** Feed Now: dispenses [portions] and reports back in [onDone]. */
-    fun feedNow(context: Context, portions: Int, source: FeedSource = FeedSource.MANUAL, onDone: (FeedEntry) -> Unit) {
+    /**
+     * Feed Now: dispenses [portions] from [target] (a serial, [ALL], or null for the selected
+     * feeder) and reports back in [onDone], with one entry per feeder.
+     */
+    fun feedNow(context: Context, portions: Int, source: FeedSource = FeedSource.MANUAL, target: String? = null, onDone: (List<FeedEntry>) -> Unit) {
         if (_feeding.value) return
         val app = context.applicationContext
         _feeding.value = true
         scope.launch {
-            val entry = withContext(Dispatchers.IO) { dispense(app, portions, source) }
+            val entries = withContext(Dispatchers.IO) { dispenseTo(app, target, portions, source) }
             _feeding.value = false
-            if (entry.message.contains("Sign in again")) signOut(app)
-            onDone(entry)
+            if (entries.any { it.message.contains("Sign in again") }) signOut(app)
+            onDone(entries)
+        }
+    }
+
+    /** Blocking: [dispense] to each feeder of [target]. */
+    fun dispenseTo(context: Context, target: String?, portions: Int, source: FeedSource, requestId: String? = null, meal: String? = null): List<FeedEntry> {
+        val serials = targets(context, target)
+        if (serials.isEmpty()) return listOf(dispense(context, portions, source, requestId, meal, null))
+        return serials.map { serial ->
+            // A request id per feeder, so a repeat of the same meal is still recognised per feeder.
+            val id = requestId?.let { if (serials.size > 1) java.util.UUID.nameUUIDFromBytes("$it-$serial".toByteArray()).toString() else it }
+            dispense(context, portions, source, id, meal, serial)
+        }
+    }
+
+    /** "Petbot: dispensing 2 portions", or a feeder's error; one line per feeder, names only when there are several. */
+    fun outcome(context: Context, entries: List<FeedEntry>): String {
+        val named = entries.size > 1
+        return entries.joinToString("\n") { e ->
+            val text = if (e.ok) "Dispensing ${portionsLabel(e.portions)}" else e.message
+            if (named) "${Session.label(context, e.feeder) ?: "Feeder"}: ${text.replaceFirstChar { it.lowercase() }}" else text
         }
     }
 
@@ -232,9 +277,8 @@ object Feeder {
      * Sends one feed with the saved session and logs it. Blocking: call it off the main thread.
      * Used by Feed Now, scheduled meals and the test.
      */
-    fun dispense(context: Context, portions: Int, source: FeedSource, requestId: String? = null, meal: String? = null): FeedEntry {
+    fun dispense(context: Context, portions: Int, source: FeedSource, requestId: String? = null, meal: String? = null, serial: String? = Session.feeder(context)): FeedEntry {
         val token = Session.token(context)
-        val serial = Session.feeder(context)
         val (ok, message) = when {
             token == null -> false to "Not signed in. Sign in again."
             serial == null -> false to "No feeder picked."
@@ -247,7 +291,7 @@ object Feeder {
                 false to "Couldn't confirm the feed. Check the feeder's log."
             }
         }
-        return FeedLog.add(context, FeedEntry(System.currentTimeMillis(), portions, source, ok, message, meal))
+        return FeedLog.add(context, FeedEntry(System.currentTimeMillis(), portions, source, ok, message, meal, serial))
     }
 
     private fun message(e: Throwable): String = when (e) {
@@ -270,10 +314,12 @@ data class FeedEntry(
     val message: String,
     /** The meal's name, for scheduled feeds. */
     val meal: String? = null,
+    /** The feeder's serial; null in feeds logged before PetBro knew several feeders. */
+    val feeder: String? = null,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("time", time).put("portions", portions).put("source", source.name)
-        .put("ok", ok).put("message", message).put("meal", meal ?: JSONObject.NULL)
+        .put("ok", ok).put("message", message).put("meal", meal ?: JSONObject.NULL).put("feeder", feeder ?: JSONObject.NULL)
 
     companion object {
         fun fromJson(o: JSONObject) = FeedEntry(
@@ -283,6 +329,7 @@ data class FeedEntry(
             ok = o.optBoolean("ok"),
             message = o.optString("message"),
             meal = o.optString("meal").takeIf { it.isNotEmpty() && it != "null" },
+            feeder = o.optString("feeder").takeIf { it.isNotEmpty() && it != "null" },
         )
     }
 }
@@ -309,9 +356,12 @@ object FeedLog {
         (0 until a.length()).map { FeederRecord.fromJson(a.getJSONObject(it)) }
     }.getOrDefault(emptyList())
 
-    fun setFeeder(context: Context, records: List<FeederRecord>) {
-        prefs(context).edit().putString("feeder", JSONArray(records.map { it.toJson() }).toString()).apply()
-        _feeder.value = records
+    /** Replaces feeder [serial]'s part of the feeders' record. */
+    @Synchronized
+    fun setFeeder(context: Context, serial: String, records: List<FeederRecord>) {
+        val all = loadFeeder(context).filter { it.serial != serial && it.serial != null } + records.map { it.copy(serial = serial) }
+        prefs(context).edit().putString("feeder", JSONArray(all.map { it.toJson() }).toString()).apply()
+        _feeder.value = all
         FeedWidget.updateAll(context)
     }
 
@@ -324,14 +374,21 @@ object FeedLog {
         val window = 3 * 60_000L
         val unclaimed = own.filter { it.ok }.toMutableList()
         val others = feeder.filter { r ->
-            val match = unclaimed.minByOrNull { kotlin.math.abs(it.time - r.time) }?.takeIf { kotlin.math.abs(it.time - r.time) <= window }
+            // The same feeder's (feeds from before several feeders name none, so they match any).
+            val match = unclaimed.filter { it.feeder == null || r.serial == null || it.feeder == r.serial }
+                .minByOrNull { kotlin.math.abs(it.time - r.time) }?.takeIf { kotlin.math.abs(it.time - r.time) <= window }
             if (match != null) unclaimed.remove(match)
             match == null && r.portions > 0
-        }.map { FeedEntry(it.time, it.portions, FeedSource.FEEDER, ok = true, message = "", meal = it.label) }
+        }.map { FeedEntry(it.time, it.portions, FeedSource.FEEDER, ok = true, message = "", meal = it.label, feeder = it.serial) }
         return (own + others).sortedByDescending { it.time }
     }
 
-    fun merged(context: Context): List<FeedEntry> = merge(load(context), loadFeeder(context))
+    /** Everything, or only feeder [serial]'s (feeds from before several feeders count as the selected one's). */
+    fun merged(context: Context, serial: String? = null): List<FeedEntry> =
+        merge(load(context), loadFeeder(context)).let { all -> if (serial == null) all else all.filter { it.belongsTo(serial, Session.feeder(context)) } }
+
+    /** Whether [this] feed went to [serial], counting unlabelled old feeds as [selected]'s. */
+    fun FeedEntry.belongsTo(serial: String, selected: String?) = (feeder ?: selected) == serial
 
     private fun load(context: Context): List<FeedEntry> = runCatching {
         val array = JSONArray(prefs(context).getString("entries", "[]"))
@@ -355,12 +412,12 @@ object FeedLog {
     }
 
     /** The last feed that went out, read fresh (the widget runs without the app). */
-    fun lastFed(context: Context): FeedEntry? = merged(context).firstOrNull { it.ok }
+    fun lastFed(context: Context, serial: String? = null): FeedEntry? = merged(context, serial).firstOrNull { it.ok }
 
     /** Today's feeds that went out, read fresh. */
-    fun todayFed(context: Context): List<FeedEntry> {
+    fun todayFed(context: Context, serial: String? = null): List<FeedEntry> {
         val start = java.time.LocalDate.now().atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
-        return merged(context).filter { it.ok && it.time >= start }
+        return merged(context, serial).filter { it.ok && it.time >= start }
     }
 }
 
@@ -378,7 +435,8 @@ object FeedNotifications {
             PendingIntent.FLAG_IMMUTABLE,
         )
         // Served: just what went out. Failed: an error saying why.
-        val meal = entry.meal ?: "Meal"
+        val meal = (entry.meal ?: "Meal") +
+            (if (Session.feeders(context).size > 1) Session.label(context, entry.feeder)?.let { " ($it)" } ?: "" else "")
         val title = if (entry.ok) "$meal served" else "$meal didn't go out"
         val text = if (entry.ok) portionsLabel(entry.portions) else entry.message
         val notification = android.app.Notification.Builder(context, CHANNEL)
@@ -389,7 +447,8 @@ object FeedNotifications {
             .setContentIntent(open)
             .setAutoCancel(true)
             .build()
-        runCatching { manager.notify(ID, notification) }
+        // One per feeder, so a meal for every feeder doesn't replace its own notifications.
+        runCatching { manager.notify(ID + (entry.feeder?.hashCode()?.and(0xFFFF) ?: 0), notification) }
     }
 }
 

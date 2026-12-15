@@ -59,6 +59,7 @@ object Prefs {
         val p = prefs(context)
         _haptics.value = p.getBoolean("haptics", true)
         _quick.value = quickPortions(context)
+        _quickAll.value = quickAll(context)
         _automation.value = automationOn(context)
         _alerts.value = alertsOn(context)
         _alertKinds.value = FeederAlerts.Problem.entries.filter { alertKind(context, it) }.toSet()
@@ -69,6 +70,17 @@ object Prefs {
     fun setHaptics(context: Context, on: Boolean) {
         prefs(context).edit().putBoolean("haptics", on).apply()
         _haptics.value = on
+    }
+
+    private val _quickAll = MutableStateFlow(false)
+    /** Whether the tile, shortcut and automation (without a feeder named) feed every feeder, not just the selected one. */
+    val quickAll: StateFlow<Boolean> = _quickAll
+
+    fun quickAll(context: Context) = prefs(context).getBoolean("quickAll", false)
+
+    fun setQuickAll(context: Context, all: Boolean) {
+        prefs(context).edit().putBoolean("quickAll", all).apply()
+        _quickAll.value = all
     }
 
     fun quickPortions(context: Context) = prefs(context).getInt("quickPortions", 1).coerceIn(1, Petlibro.MAX_PORTIONS)

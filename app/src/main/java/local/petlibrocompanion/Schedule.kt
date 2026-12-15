@@ -33,6 +33,11 @@ data class Meal(
     val hour: Int = 8,
     val minute: Int = 0,
     val portions: Int = 1,
+    /**
+     * Which feeder it feeds: a serial, [Feeder.ALL], or null for the selected feeder (meals from
+     * before several feeders, until one is picked).
+     */
+    val feeder: String? = null,
 ) {
     /** The next feeding strictly after [after], or null if nothing can match (weekly with no days picked). */
     fun nextRun(after: LocalDateTime = LocalDateTime.now()): LocalDateTime? {
@@ -62,6 +67,7 @@ data class Meal(
         .put("hour", hour)
         .put("minute", minute)
         .put("portions", portions)
+        .put("feeder", feeder ?: JSONObject.NULL)
 
     companion object {
         const val LAST_DAY = 0
@@ -80,6 +86,7 @@ data class Meal(
                 hour = o.optInt("hour", d.hour).coerceIn(0, 23),
                 minute = o.optInt("minute", d.minute).coerceIn(0, 59),
                 portions = o.optInt("portions", d.portions).coerceIn(1, Petlibro.MAX_PORTIONS),
+                feeder = o.optString("feeder").takeIf { it.isNotBlank() && it != "null" },
             )
         }
 
@@ -215,18 +222,20 @@ object MealScheduler {
         Thread({
             try {
                 meals.forEach { meal ->
-                    val entry = if (late) {
-                        FeedLog.add(
-                            context,
-                            FeedEntry(System.currentTimeMillis(), meal.portions, FeedSource.SCHEDULED, false,
-                                "Skipped: the alarm came more than 5 minutes late.", meal.name),
-                        )
+                    val entries = if (late) {
+                        Feeder.targets(context, meal.feeder).ifEmpty { listOf(null) }.map { serial ->
+                            FeedLog.add(
+                                context,
+                                FeedEntry(System.currentTimeMillis(), meal.portions, FeedSource.SCHEDULED, false,
+                                    "Skipped: the alarm came more than 5 minutes late.", meal.name, serial),
+                            )
+                        }
                     } else {
                         // The same request id for the same meal and time, so Petlibro can drop a repeat.
                         val requestId = UUID.nameUUIDFromBytes("${meal.id}-$whenMs".toByteArray()).toString()
-                        Feeder.dispense(context, meal.portions, FeedSource.SCHEDULED, requestId, meal.name)
+                        Feeder.dispenseTo(context, meal.feeder, meal.portions, FeedSource.SCHEDULED, requestId, meal.name)
                     }
-                    FeedNotifications.meal(context, entry)
+                    entries.forEach { FeedNotifications.meal(context, it) }
                 }
             } finally {
                 pending.finish()

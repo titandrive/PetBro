@@ -42,27 +42,40 @@ object FeederAlerts {
         alarms.setInexactRepeating(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + every, every, pending)
     }
 
-    /** Blocking: checks the feeder and notifies about new problems. */
+    /** Blocking: checks every feeder and notifies about new problems. */
     fun check(context: Context) {
         if (!Prefs.alertsOn(context)) return
         val token = Session.token(context) ?: return
-        val serial = Session.feeder(context) ?: return
-        val p = runCatching { Petlibro.problems(token, serial) }.getOrNull() ?: return
-        val now = buildSet {
-            if (p.offline) add(Problem.OFFLINE)
-            if (p.foodLow) add(Problem.FOOD_LOW)
-            if (p.lidBlocked) add(Problem.LID_BLOCKED)
-            if (p.error != null) add(Problem.ERROR)
-            if (p.desiccantDue) add(Problem.DESICCANT)
-        }.filter { Prefs.alertKind(context, it) }.toSet()
+        val feeders = Session.feeders(context)
         val before = prefs(context).getStringSet("active", emptySet()).orEmpty()
-        prefs(context).edit().putStringSet("active", now.map { it.name }.toSet()).apply()
-        (now.filter { it.name !in before }).forEach { problem ->
-            notify(context, problem, if (problem == Problem.ERROR) p.error else null)
+        // Problems are kept as "serial:PROBLEM", so each feeder's start and clear on their own.
+        val now = mutableSetOf<String>()
+        feeders.forEach { f ->
+            val p = runCatching { Petlibro.problems(token, f.serial) }.getOrNull()
+            if (p == null) {
+                // Couldn't check: keep what was known, so nothing re-notifies next time.
+                now += before.filter { it.startsWith("${f.serial}:") }
+                return@forEach
+            }
+            val found = buildSet {
+                if (p.offline) add(Problem.OFFLINE)
+                if (p.foodLow) add(Problem.FOOD_LOW)
+                if (p.lidBlocked) add(Problem.LID_BLOCKED)
+                if (p.error != null) add(Problem.ERROR)
+                if (p.desiccantDue) add(Problem.DESICCANT)
+            }.filter { Prefs.alertKind(context, it) }
+            found.forEach { problem ->
+                val key = "${f.serial}:${problem.name}"
+                now += key
+                // Before several feeders, keys were just the problem's name (for the selected feeder).
+                val known = key in before || (problem.name in before && f.serial == Session.feeder(context))
+                if (!known) notify(context, problem, if (problem == Problem.ERROR) p.error else null, f, feeders.size > 1)
+            }
         }
+        prefs(context).edit().putStringSet("active", now).apply()
     }
 
-    private fun notify(context: Context, problem: Problem, detail: String?) {
+    private fun notify(context: Context, problem: Problem, detail: String?, feeder: Device, several: Boolean) {
         val manager = context.getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel(CHANNEL, "Feeder alerts", NotificationManager.IMPORTANCE_DEFAULT))
         val open = PendingIntent.getActivity(
@@ -70,8 +83,7 @@ object FeederAlerts {
             Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE,
         )
-        val name = Session.devices(context)?.firstOrNull { it.serial == Session.feeder(context) }
-            ?.let { it.copy(nickname = Session.nickname(context, it.serial)).label }
+        val name = feeder.label
         val text = detail ?: when (problem) {
             Problem.OFFLINE -> "Petlibro can't reach it. Check its power and Wi-Fi."
             Problem.FOOD_LOW -> "Top it up soon."
@@ -81,13 +93,16 @@ object FeederAlerts {
         }
         val notification = android.app.Notification.Builder(context, CHANNEL)
             .setSmallIcon(R.drawable.ic_logo)
-            .setContentTitle(name?.let { problem.title.replaceFirst("Feeder", it) } ?: problem.title)
+            .setContentTitle(
+                if (problem.title.startsWith("Feeder")) problem.title.replaceFirst("Feeder", name)
+                else problem.title + if (several) " ($name)" else ""
+            )
             .setContentText(text)
             .setStyle(android.app.Notification.BigTextStyle().bigText(text))
             .setContentIntent(open)
             .setAutoCancel(true)
             .build()
-        runCatching { manager.notify(100 + problem.ordinal, notification) }
+        runCatching { manager.notify(100 + problem.ordinal + 10 * (feeder.serial.hashCode() and 0xFFF), notification) }
     }
 }
 
